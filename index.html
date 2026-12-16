@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<meta name="theme-color" content="#0d1412"><meta name="mobile-web-app-capable" content="yes">
+<title>Shotwise</title>
+<style>
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;height:100%;background:#0d1412;color:#eef5f2;font:14px system-ui,sans-serif}
+body{display:flex;flex-direction:column;overflow:hidden}
+button{font:inherit;color:inherit;background:#1d2a26;border:0;border-radius:99px;padding:10px 14px;min-width:44px}
+button.on{background:#6ee7c2;color:#06251b}
+#top,#looks,#zooms,#bar{display:flex;justify-content:center;gap:8px;padding:8px 12px}
+#top{justify-content:space-between;align-items:center}
+#stage{flex:1;min-height:0;display:flex;align-items:center;justify-content:center}
+#view{touch-action:none;max-width:100%;max-height:100%}
+#hint{text-align:center;min-height:20px;color:#a9c4bb}
+#bar{justify-content:space-around;align-items:center;padding-bottom:max(14px,env(safe-area-inset-bottom))}
+#shot{width:72px;height:72px;border:5px solid #fff;background:#cfd8d5;padding:0}
+#scan{width:56px;height:56px;font-size:24px;color:#ffd166}
+#shot.ready{background:#6ee7c2;box-shadow:0 0 18px #6ee7c2}
+#start{position:fixed;inset:0;margin:auto;width:220px;height:52px;background:#6ee7c2;color:#06251b}
+#saved{width:56px;height:56px;border-radius:12px;background:#1d2a26;overflow:hidden;display:block}
+#saved img{width:100%;height:100%;object-fit:cover}
+video{display:none}
+</style></head><body>
+<div id="top"><b>Shotwise</b><span id="level"></span><button id="grid" class="on">Grid</button></div>
+<div id="stage"><canvas id="view" width="1080" height="1440"></canvas></div>
+<div id="hint">Tap ✦ to find a shot, or drag to draw your own frame</div>
+<div id="zooms"></div><div id="looks"></div>
+<div id="bar"><a id="saved" title="Last photo (tap to save again)"></a><button id="shot" aria-label="Take photo"></button><button id="scan" aria-label="Find a shot">✦</button></div>
+<button id="start">Start camera</button>
+<video playsinline muted></video>
+<script>
+const $=id=>document.getElementById(id), video=document.querySelector('video'), view=$('view'), g=view.getContext('2d');
+const W=1080,H=1440,AW=48,AH=64;
+const LOOKS={Natural:'none',Warm:'sepia(.25) saturate(1.25) contrast(1.05)',Fade:'contrast(.85) brightness(1.08) saturate(.8)',Mono:'grayscale(1) contrast(1.2)'};
+let track,hw=null,zoom=1,look='Natural',grid=true,target=null,prev=null,drag=null,last=0,ready=false;
+const small=Object.assign(document.createElement('canvas'),{width:AW,height:AH}), sg=small.getContext('2d',{willReadFrequently:true});
+
+$('start').onclick=async()=>{
+  try{
+    const s=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'},width:{ideal:1920},height:{ideal:1440}},audio:false});
+    video.srcObject=s; await video.play(); track=s.getVideoTracks()[0];
+    const c=track.getCapabilities?track.getCapabilities():{}; hw=c.zoom||null;
+    $('start').hidden=true; buildZooms(); requestAnimationFrame(loop);
+  }catch(e){$('hint').textContent='Camera blocked ('+e.name+'). Open over https and allow camera access.';}
+};
+
+function buildZooms(){
+  const list=(hw?[hw.min,1,2,5].filter(z=>z>=hw.min&&z<=hw.max):[1,2,3]);
+  $('zooms').replaceChildren(...[...new Set(list)].map(z=>{const b=document.createElement('button');b.textContent=+z.toFixed(1)+'x';b.dataset.z=z;b.onclick=()=>setZoom(z);return b}));
+  setZoom(1);
+}
+async function setZoom(z){
+  z=Math.max(hw?hw.min:1,Math.min(hw?hw.max:6,z));
+  if(hw){try{await track.applyConstraints({advanced:[{zoom:z}]})}catch(e){return}}
+  const k=z/zoom; zoom=z; prev=null;
+  if(target){target.x=.5+(target.x-.5)*k;target.y=.5+(target.y-.5)*k;target.s*=k}
+  for(const b of $('zooms').children)b.className=Math.abs(b.dataset.z-z)<.05?'on':'';
+}
+
+// draw the camera, center-cropped to 3:4 (plus digital zoom if the camera has no zoom control)
+function frame(ctx,w,h){
+  const vw=video.videoWidth,vh=video.videoHeight,d=hw?1:zoom;
+  const cw=Math.min(vw,vh*w/h)/d,ch=cw*h/w;
+  ctx.drawImage(video,(vw-cw)/2,(vh-ch)/2,cw,ch,0,0,w,h);
+}
+function gray(){
+  frame(sg,AW,AH); const d=sg.getImageData(0,0,AW,AH).data,a=new Float32Array(AW*AH);
+  for(let i=0;i<a.length;i++)a[i]=.3*d[i*4]+.59*d[i*4+1]+.11*d[i*4+2];
+  return {a,d};
+}
+// follow the scene between frames so the target stays on the same spot
+function follow(cur){
+  if(prev&&target){
+    let best=1e9,bx=0,by=0;
+    for(let dy=-6;dy<=6;dy++)for(let dx=-6;dx<=6;dx++){
+      let sum=0,n=0;
+      for(let y=8;y<AH-8;y+=2)for(let x=7;x<AW-7;x+=2){sum+=Math.abs(cur[(y+dy)*AW+x+dx]-prev[y*AW+x]);n++}
+      const score=sum/n+.05*(Math.abs(dx)+Math.abs(dy));
+      if(score<best){best=score;bx=dx;by=dy}
+    }
+    target.x+=bx/AW; target.y+=by/AH;
+  }
+  prev=cur;
+}
+// score candidate crops: keep detail and color inside, put it on the thirds, avoid cutting through it
+function findShot(){
+  if(!track)return;
+  const {a,d}=gray(),sal=new Float32Array(AW*AH);
+  let mr=0,mg=0,mb=0;for(let i=0;i<AW*AH;i++){mr+=d[i*4];mg+=d[i*4+1];mb+=d[i*4+2]}
+  mr/=AW*AH;mg/=AW*AH;mb/=AW*AH;let total=0;
+  for(let y=1;y<AH-1;y++)for(let x=1;x<AW-1;x++){const i=y*AW+x;
+    const v=Math.abs(a[i+1]-a[i-1])+Math.abs(a[i+AW]-a[i-AW])+.6*Math.hypot(d[i*4]-mr,d[i*4+1]-mg,d[i*4+2]-mb);
+    sal[i]=v*v;total+=v*v}
+  let best=null;
+  for(const s of [.85,.72,.6]){const w=Math.round(AW*s),h=Math.round(AH*s);
+    for(let y0=0;y0<=AH-h;y0+=2)for(let x0=0;x0<=AW-w;x0+=2){
+      let m=0,mx=0,my=0,edge=0;
+      for(let y=y0;y<y0+h;y++)for(let x=x0;x<x0+w;x++){const v=sal[y*AW+x];m+=v;mx+=v*(x-x0);my+=v*(y-y0);
+        if(x<x0+2||x>=x0+w-2||y<y0+2||y>=y0+h-2)edge+=v}
+      if(!m)continue;
+      const u=mx/m/w,v=my/m/h;
+      const third=Math.min(...[[1/3,1/3],[2/3,1/3],[1/3,2/3],[2/3,2/3],[.5,.5]].map(p=>Math.hypot(u-p[0],v-p[1])));
+      const score=m/total+.25*(m/total)/(s*s)-third*.8-edge/m*.6;
+      if(!best||score>best.score)best={score,x:(x0+w/2)/AW,y:(y0+h/2)/AH,s};
+    }}
+  target=best||{x:.5,y:.5,s:.75}; prev=a;
+}
+
+function loop(t){
+  requestAnimationFrame(loop);
+  if(!video.videoWidth)return;
+  if(target&&t-last>60){last=t;follow(gray().a)}
+  g.filter=LOOKS[look];frame(g,W,H);g.filter='none';
+  if(grid){g.strokeStyle='#fff5';g.lineWidth=2;g.beginPath();for(const i of[1,2]){g.moveTo(W*i/3,0);g.lineTo(W*i/3,H);g.moveTo(0,H*i/3);g.lineTo(W,H*i/3)}g.stroke()}
+  ready=false;let msg=null;
+  if(drag&&drag.x1!=null){g.strokeStyle='#6ee7c2';g.lineWidth=6;g.strokeRect(drag.x0*W,drag.y0*H,(drag.x1-drag.x0)*W,(drag.y1-drag.y0)*H)}
+  else if(target){
+    const {x,y,s}=target,dx=x-.5,dy=y-.5;
+    ready=Math.abs(dx)<.05&&Math.abs(dy)<.05&&s>.9&&s<1.1;
+    g.strokeStyle=ready?'#6ee7c2':'#ffd166';g.lineWidth=6;g.strokeRect((x-s/2)*W,(y-s/2)*H,s*W,s*H);
+    g.beginPath();g.arc(x*W,y*H,22,0,7);g.stroke();g.beginPath();g.arc(W/2,H/2,40,0,7);g.strokeStyle='#fff';g.stroke();
+    if(ready)msg='Perfect. Take the shot';
+    else if(Math.abs(x-.5)>.8||Math.abs(y-.5)>.8){target=null;msg='Lost the frame. Tap ✦ again'}
+    else if(Math.abs(dx)>=.05||Math.abs(dy)>=.05)msg='Move '+(Math.abs(dx)>Math.abs(dy)?(dx>0?'right →':'← left'):(dy>0?'down ↓':'up ↑'));
+    else msg=s<=.9?'Zoom in: tap here ('+(zoom/s).toFixed(1)+'x)':'Zoom out or step back';
+  }
+  if(msg)$('hint').textContent=msg;
+  $('shot').className=ready?'ready':'';
+}
+
+$('hint').onclick=()=>{if(target&&target.s<=.9)setZoom(zoom/target.s)};
+$('scan').onclick=findShot;
+$('grid').onclick=e=>{grid=!grid;e.target.className=grid?'on':''};
+for(const name in LOOKS){const b=document.createElement('button');b.textContent=name;b.className=name===look?'on':'';
+  b.onclick=()=>{look=name;for(const o of $('looks').children)o.className=o===b?'on':''};$('looks').append(b)}
+
+const pos=e=>{const r=view.getBoundingClientRect();return [Math.max(0,Math.min(1,(e.clientX-r.left)/r.width)),Math.max(0,Math.min(1,(e.clientY-r.top)/r.height))]};
+view.onpointerdown=e=>{const [x,y]=pos(e);drag={x0:x,y0:y};view.setPointerCapture(e.pointerId)};
+view.onpointermove=e=>{if(drag)[drag.x1,drag.y1]=pos(e)};
+view.onpointerup=()=>{if(drag&&drag.x1!=null){const s=Math.max(Math.abs(drag.x1-drag.x0),Math.abs(drag.y1-drag.y0));
+  if(s>.15){target={x:(drag.x0+drag.x1)/2,y:(drag.y0+drag.y1)/2,s:Math.min(s,1)};prev=null}}drag=null};
+view.onpointercancel=()=>drag=null;
+
+$('shot').onclick=()=>{
+  if(!video.videoWidth)return;
+  const vw=video.videoWidth,vh=video.videoHeight,w=Math.round(Math.min(vw,vh*.75)/(hw?1:zoom));
+  const c=Object.assign(document.createElement('canvas'),{width:w,height:Math.round(w/.75)}),x=c.getContext('2d');
+  x.filter=LOOKS[look];frame(x,c.width,c.height);
+  c.toBlob(b=>{const url=URL.createObjectURL(b),a=$('saved');if(a.href)URL.revokeObjectURL(a.href);
+    a.href=url;a.download='shotwise-'+Date.now()+'.jpg';const i=new Image();i.src=url;a.replaceChildren(i);a.click()},'image/jpeg',.95);
+};
+addEventListener('deviceorientation',e=>{if(e.gamma==null||Math.abs(e.beta)<30)return;const r=Math.round(e.gamma);
+  $('level').textContent=Math.abs(r)<2?'Level ✓':'Tilt '+r+'°'});
+</script></body></html>
